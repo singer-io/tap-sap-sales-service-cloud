@@ -16,7 +16,7 @@ import copy
 import re
 from abc import ABC
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from requests.exceptions import Timeout
 from singer import (Transformer, get_bookmark, get_logger, metadata, metrics,
@@ -367,17 +367,21 @@ class BaseStream(ABC):
         """Return the saved key to resume after, or None for a fresh load."""
         value = get_bookmark(state, self.tap_stream_id, FT_LAST_KEY)
         field = get_bookmark(state, self.tap_stream_id, FT_ORDERBY_FIELD)
-        if value and field == self.orderby_field:
+        if isinstance(value, str) and value and field == self.orderby_field:
             return value
         return None
 
-    def _filtered_count(self, odata_filter: Optional[str]) -> Optional[int]:
-        """Server-side ``$inlinecount`` for this stream under *odata_filter*."""
+    def _filtered_count(
+        self, odata_filter: Optional[str]
+    ) -> Tuple[int, List[Dict]]:
+        """Server-side ``$inlinecount`` under *odata_filter*, plus one row."""
         params: Dict[str, Any] = {"$top": 1, "$inlinecount": "allpages"}
         if odata_filter:
             params["$filter"] = odata_filter
         payload = self._get_with_null_filter_fallback(params)
-        return int(((payload or {}).get("d") or {}).get("__count"))
+        data = (payload or {}).get("d") or {}
+        rows = data.get("results")
+        return int(data.get("__count")), rows if isinstance(rows, list) else []
 
     def _first_key_comparison_works(self, value: str) -> bool:
         """Check that 'ge' and 'lt' on the first key compare as expected.
@@ -385,18 +389,24 @@ class BaseStream(ABC):
         Some entities (the context-dependent code lists) accept '<key> ge x'
         but treat every comparison operator as equality, so a resume from
         'ge' would silently skip the rows after the checkpoint. For a real
-        comparison, rows '>= value' plus rows '< value' are all the rows.
+        comparison, rows '>= value' plus rows '< value' are all the rows, and
+        no row returned for '< value' has the boundary key itself. The second
+        condition matters because two equally sized key groups make an
+        equality-only backend pass the sum alone. C4C rejects 'ge and lt' on
+        one property, so the row sampled by the '<' request is used instead.
         Checked once per stream and run; any doubt means "no".
         """
         if self._key_comparison_ok is None:
             literal = _odata_string_literal(value)
             key = self.orderby_field
             try:
-                total = self._filtered_count(None)
-                at_least = self._filtered_count(f"{key} ge {literal}")
-                below = self._filtered_count(f"{key} lt {literal}")
+                total, _ = self._filtered_count(None)
+                at_least, _ = self._filtered_count(f"{key} ge {literal}")
+                below, sample = self._filtered_count(f"{key} lt {literal}")
                 self._key_comparison_ok = bool(
-                    total and at_least + below == total
+                    total
+                    and at_least + below == total
+                    and not any(row.get(key) == value for row in sample)
                 )
             except (SAPSalesServiceCloudError, Timeout, TypeError,
                     ValueError):
@@ -409,6 +419,19 @@ class BaseStream(ABC):
                     self.tap_stream_id, key,
                 )
         return self._key_comparison_ok
+
+    def _withdraw_full_table_checkpoint(
+        self, base_state: Dict, checkpoint_written: bool
+    ) -> None:
+        """Emit STATE without a resume point, if one could be in effect.
+
+        That is the case when this run already emitted one, or when the
+        starting state carried one that a resume would otherwise reuse.
+        """
+        snapshot = copy.deepcopy(base_state)
+        had_saved = self._clear_full_table_checkpoint(snapshot)
+        if had_saved or checkpoint_written:
+            write_state(snapshot)
 
     def _clear_full_table_checkpoint(self, state: Dict) -> bool:
         """Drop the resume point; return whether there was one."""
@@ -424,6 +447,7 @@ class BaseStream(ABC):
 
     def _write_full_table_checkpoint(
         self,
+        base_state: Dict,
         state: Dict,
         transformer: Transformer,
         last_key_value: str,
@@ -435,17 +459,24 @@ class BaseStream(ABC):
         Queued batched children are flushed first: a resume starts at the
         checkpointed key, so a parent that was only queued would never get
         its children fetched.
+
+        The STATE message is built from *base_state*, a copy taken when the
+        stream started, and not from the live *state*. Descendants with their
+        own replication key advance their bookmarks in memory as parents are
+        processed; persisting those would make a resume skip older children
+        of parents that were never reached.
         """
         for child in batch_children:
             queue = pending[id(child)]
             if queue:
                 child.sync_parent_batch(state, transformer, queue)
                 pending[id(child)] = []
-        write_bookmark(state, self.tap_stream_id, FT_LAST_KEY, last_key_value)
+        snapshot = copy.deepcopy(base_state)
+        write_bookmark(snapshot, self.tap_stream_id, FT_LAST_KEY, last_key_value)
         write_bookmark(
-            state, self.tap_stream_id, FT_ORDERBY_FIELD, self.orderby_field
+            snapshot, self.tap_stream_id, FT_ORDERBY_FIELD, self.orderby_field
         )
-        write_state(state)
+        write_state(snapshot)
         LOGGER.info(
             "Stream '%s' — checkpoint written at %s=%s.",
             self.tap_stream_id, self.orderby_field, last_key_value,
@@ -1075,6 +1106,10 @@ class BaseStream(ABC):
                     checkpoint_page_size = 0
         last_key_value = None
         fetched = 0
+        checkpoint_written = False
+        checkpoint_base = (
+            copy.deepcopy(state) if checkpoint_page_size else None
+        )
 
         records = self.get_records(
             state=state, parent_obj=parent_obj, parent_objs=parent_objs
@@ -1176,8 +1211,9 @@ class BaseStream(ABC):
                             key_value, last_key_value,
                         )
                         checkpoint_page_size = 0
-                        if self._clear_full_table_checkpoint(state):
-                            write_state(state)
+                        self._withdraw_full_table_checkpoint(
+                            checkpoint_base, checkpoint_written
+                        )
                     else:
                         last_key_value = key_value
                         fetched += 1
@@ -1186,9 +1222,10 @@ class BaseStream(ABC):
                                 last_key_value
                             ):
                                 self._write_full_table_checkpoint(
-                                    state, transformer, last_key_value,
-                                    batch_children, pending,
+                                    checkpoint_base, state, transformer,
+                                    last_key_value, batch_children, pending,
                                 )
+                                checkpoint_written = True
                             else:
                                 checkpoint_page_size = 0
 
@@ -1205,9 +1242,16 @@ class BaseStream(ABC):
                     value=current_max_bookmark,
                 )
 
-            # Finished: the next run is a fresh full load. The caller emits
-            # STATE as soon as the stream completes.
-            if self._can_checkpoint_full_table(parent_obj, parent_objs):
+            # Finished: the next run is a fresh full load. This also covers
+            # loads that could not checkpoint (e.g. the stream became
+            # ineligible), so an old resume point can never be reused later.
+            # The caller emits STATE as soon as the stream completes.
+            if (
+                not self.parent
+                and not parent_obj
+                and not parent_objs
+                and self.is_selected()
+            ):
                 self._clear_full_table_checkpoint(state)
 
             return counter.value

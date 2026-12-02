@@ -1543,21 +1543,41 @@ class TestFullTableCheckpoint(unittest.TestCase):
         )
 
 
-class _CountServer:
-    """Answers '$inlinecount' requests from per-filter-operator counts."""
+class _FilterServer:
+    """Evaluates '<key> ge|lt|eq 'v'' filters over a list of key values.
 
-    def __init__(self, total, at_least, below, fail=False):
-        self.counts = {None: total, "ge": at_least, "lt": below}
+    ``mode="equality"`` mimics the context-keyed code lists: every
+    comparison operator behaves like 'eq'.
+    """
+
+    CLAUSE = re.compile(r"(\w+) (ge|lt|eq) '((?:[^']|'')*)'")
+
+    def __init__(self, keys, mode="real", fail=False):
+        self.keys = list(keys)
+        self.mode = mode
         self.fail = fail
         self.calls = 0
+
+    def _matches(self, key, op, value):
+        if self.mode == "equality" or op == "eq":
+            return key == value
+        return key >= value if op == "ge" else key < value
 
     def __call__(self, path, params=None, headers=None):
         self.calls += 1
         if self.fail:
             raise SAPSalesServiceCloudBadRequestError("no")
-        match = re.search(r" (ge|lt) '", params.get("$filter", ""))
-        count = self.counts[match.group(1) if match else None]
-        return {"d": {"results": [], "__count": str(count)}}
+        clauses = self.CLAUSE.findall(params.get("$filter", ""))
+        rows = [
+            {"ObjectID": key} for key in self.keys
+            if all(self._matches(key, op, val.replace("''", "'"))
+                   for _, op, val in clauses)
+        ]
+        return {"d": {"results": rows[:params["$top"]],
+                      "__count": str(len(rows))}}
+
+
+_KEYS = ["K1", "K2", "K3", "K4", "K5"]
 
 
 class TestFullTableKeyComparisonProbe(unittest.TestCase):
@@ -1575,24 +1595,34 @@ class TestFullTableKeyComparisonProbe(unittest.TestCase):
         return stream
 
     @parameterized.expand([
-        ("real_comparison", _CountServer(772, 523, 249), True),
-        ("operators_act_as_equality", _CountServer(4011, 60, 60), False),
-        ("count_unavailable", _CountServer(0, 0, 0), False),
-        ("request_fails", _CountServer(10, 5, 5, fail=True), False),
+        ("real_comparison", lambda: _FilterServer(_KEYS), "K3", True),
+        ("real_comparison_smallest_key", lambda: _FilterServer(_KEYS), "K1",
+         True),
+        ("equality_unequal_groups",
+         lambda: _FilterServer(["A"] * 4 + ["B"] * 2, "equality"), "A", False),
+        # ge and lt both return the same 3 rows and 3 + 3 equals the total,
+        # so only the boundary-key sample can reject this backend.
+        ("equality_two_equal_groups",
+         lambda: _FilterServer(["A"] * 3 + ["B"] * 3, "equality"), "A", False),
+        ("equality_checkpoint_key_missing",
+         lambda: _FilterServer(["A"] * 3 + ["B"] * 3, "equality"), "C", False),
+        ("count_unavailable", lambda: _FilterServer([]), "K2", False),
+        ("request_fails", lambda: _FilterServer(_KEYS, fail=True), "K2",
+         False),
     ])
-    def test_probe_result(self, _, server, expected):
-        stream = self._stream(server)
-        self.assertEqual(stream._first_key_comparison_works("K2"), expected)
+    def test_probe_result(self, _, make_server, value, expected):
+        stream = self._stream(make_server())
+        self.assertEqual(stream._first_key_comparison_works(value), expected)
 
     def test_probe_runs_once_per_stream(self):
-        server = _CountServer(772, 523, 249)
+        server = _FilterServer(_KEYS)
         stream = self._stream(server)
         stream._first_key_comparison_works("K2")
         stream._first_key_comparison_works("K4")
         self.assertEqual(server.calls, 3)
 
     def test_unsupported_stream_writes_no_checkpoint(self):
-        stream = self._stream(_CountServer(4011, 60, 60))
+        stream = self._stream(_FilterServer(_KEYS, "equality"))
         snapshots = []
         with patch(_WR), patch(
             _WS, side_effect=lambda s: snapshots.append(copy.deepcopy(s))
@@ -1601,7 +1631,7 @@ class TestFullTableKeyComparisonProbe(unittest.TestCase):
         self.assertEqual(snapshots, [])
 
     def test_supported_stream_writes_checkpoints(self):
-        stream = self._stream(_CountServer(5, 3, 2))
+        stream = self._stream(_FilterServer(_KEYS))
         snapshots = []
         with patch(_WR), patch(
             _WS, side_effect=lambda s: snapshots.append(copy.deepcopy(s))
@@ -1610,7 +1640,7 @@ class TestFullTableKeyComparisonProbe(unittest.TestCase):
         self.assertEqual(len(snapshots), 2)
 
     def test_unsupported_stream_ignores_saved_checkpoint(self):
-        stream = self._stream(_CountServer(4011, 60, 60))
+        stream = self._stream(_FilterServer(_KEYS, "equality"))
         state = {"bookmarks": {"test_stream": {
             "last_key_value": "K2", "orderby_field": "ObjectID"}}}
         seen = []
@@ -1621,3 +1651,160 @@ class TestFullTableKeyComparisonProbe(unittest.TestCase):
             stream.sync(state=state, transformer=self._transformer())
         self.assertEqual(seen, [{"bookmarks": {}}])
         self.assertNotIn("$filter", stream.build_params(seen[0]))
+
+
+class TestFullTableCheckpointStateHandling(unittest.TestCase):
+    """Saved state is validated, snapshots are isolated, loads clear it."""
+
+    _transformer = staticmethod(TestBatchedChildSync._transformer)
+
+    @staticmethod
+    def _saved(snapshot, stream="test_stream"):
+        return snapshot.get("bookmarks", {}).get(stream, {})
+
+    def test_non_string_saved_key_is_ignored(self):
+        stream = TestFullTableCheckpoint._enable(_make_stream())
+        for bad in (123, 1.5, ["K1"], {"k": 1}, True, ""):
+            state = {"bookmarks": {"test_stream": {
+                "last_key_value": bad, "orderby_field": "ObjectID"}}}
+            self.assertIsNone(stream._full_table_resume_value(state), bad)
+            self.assertNotIn("$filter", stream.build_params(state), bad)
+
+    def test_sync_falls_back_to_full_load_on_non_string_saved_key(self):
+        stream = TestFullTableCheckpoint._enable(_make_stream())
+        stream.client.get.side_effect = _FilterServer(_KEYS)
+        stream.get_records = MagicMock(return_value=iter(
+            TestFullTableCheckpoint._records(_KEYS)
+        ))
+        state = {"bookmarks": {"test_stream": {
+            "last_key_value": 123, "orderby_field": "ObjectID"}}}
+        written = []
+        with patch(_WR, side_effect=lambda s, r: written.append(r)), \
+                patch(_WS):
+            stream.sync(state=state, transformer=self._transformer())
+        self.assertEqual(len(written), 5)
+        self.assertEqual(state, {"bookmarks": {}})
+
+    def _parent_with_incremental_child(self):
+        parent, child = TestBatchedChildSync()._make_pair(_FakeChildServer())
+        child._batch_verified = True
+        child.replication_method = "INCREMENTAL"
+        child.replication_keys = ["ChangedOn"]
+        TestFullTableCheckpoint._enable(parent)
+        parent.get_records = MagicMock(return_value=iter(
+            TestFullTableCheckpoint._records(["P1", "P2", "P3", "P4", "P5"])
+        ))
+        # The child's own bookmark advances in memory as batches finish.
+        original = child.sync_parent_batch
+
+        def advance_child_bookmark(st, tr, parents):
+            original(st, tr, parents)
+            st.setdefault("bookmarks", {}).setdefault(
+                "child_stream", {})["ChangedOn"] = "2099-01-01T00:00:00Z"
+
+        child.sync_parent_batch = advance_child_bookmark
+        return parent, child
+
+    def test_snapshot_excludes_descendant_bookmarks_advanced_in_memory(self):
+        parent, _ = self._parent_with_incremental_child()
+        state = {"bookmarks": {"child_stream": {
+            "ChangedOn": "2020-03-01T00:00:00Z"}}}
+        snapshots = []
+        with patch(_WR), patch(
+            _WS, side_effect=lambda s: snapshots.append(copy.deepcopy(s))
+        ):
+            parent.sync(state=state, transformer=self._transformer())
+        self.assertEqual(len(snapshots), 2)
+        for snapshot in snapshots:
+            self.assertEqual(
+                snapshot["bookmarks"]["child_stream"]["ChangedOn"],
+                "2020-03-01T00:00:00Z",
+            )
+        self.assertEqual(
+            [self._saved(s)["last_key_value"] for s in snapshots],
+            ["P2", "P4"],
+        )
+        # The live state still carries the child's completed bookmark.
+        self.assertEqual(
+            state["bookmarks"]["child_stream"]["ChangedOn"],
+            "2099-01-01T00:00:00Z",
+        )
+
+    def test_withdrawn_checkpoint_snapshot_excludes_descendant_bookmarks(self):
+        parent, _ = self._parent_with_incremental_child()
+        parent.get_records = MagicMock(return_value=iter(
+            TestFullTableCheckpoint._records(["P1", "P2", "P3", "P0", "P5"])
+        ))
+        state = {"bookmarks": {"child_stream": {
+            "ChangedOn": "2020-03-01T00:00:00Z"}}}
+        snapshots = []
+        with patch(_WR), patch(
+            _WS, side_effect=lambda s: snapshots.append(copy.deepcopy(s))
+        ):
+            parent.sync(state=state, transformer=self._transformer())
+        self.assertEqual(len(snapshots), 2)
+        self.assertEqual(self._saved(snapshots[1]), {})
+        self.assertEqual(
+            snapshots[1]["bookmarks"]["child_stream"]["ChangedOn"],
+            "2020-03-01T00:00:00Z",
+        )
+
+    def test_withdraw_also_clears_checkpoint_carried_in_state(self):
+        stream = TestFullTableCheckpoint._enable(_make_stream())
+        stream.client.get.side_effect = _FilterServer(_KEYS)
+        stream.get_records = MagicMock(return_value=iter(
+            TestFullTableCheckpoint._records(["K2", "K1", "K3"])
+        ))
+        state = {"bookmarks": {"test_stream": {
+            "last_key_value": "K2", "orderby_field": "ObjectID"}}}
+        snapshots = []
+        with patch(_WR), patch(
+            _WS, side_effect=lambda s: snapshots.append(copy.deepcopy(s))
+        ):
+            stream.sync(state=state, transformer=self._transformer())
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(self._saved(snapshots[0]), {})
+
+    def _ineligible_stream(self, tweak):
+        stream = TestFullTableCheckpoint._enable(_make_stream())
+        tweak(stream)
+        stream.get_records = MagicMock(return_value=iter(
+            TestFullTableCheckpoint._records(_KEYS)
+        ))
+        return stream
+
+    def test_stale_checkpoint_cleared_after_fallback_load(self):
+        def guid(s):
+            s.orderby_edm_type = "Edm.Guid"
+
+        def other_order(s):
+            s.orderby_field = "Name"
+
+        def to_incremental(s):
+            s.replication_method = "INCREMENTAL"
+            s.replication_keys = ["ChangedOn"]
+
+        for tweak in (guid, other_order, to_incremental):
+            state = {"bookmarks": {"other": {"k": "v"}, "test_stream": {
+                "last_key_value": "K2", "orderby_field": "ObjectID"}}}
+            stream = self._ineligible_stream(tweak)
+            with patch(_WR), patch(_WS):
+                stream.sync(state=state, transformer=self._transformer())
+            self.assertNotIn(
+                "last_key_value", state["bookmarks"].get("test_stream", {}),
+                tweak.__name__,
+            )
+            self.assertEqual(state["bookmarks"]["other"], {"k": "v"})
+
+    def test_unselected_stream_keeps_its_checkpoint(self):
+        state = {"bookmarks": {"test_stream": {
+            "last_key_value": "K2", "orderby_field": "ObjectID"}}}
+        stream = TestFullTableCheckpoint._enable(
+            _make_stream(selected=False)
+        )
+        stream.get_records = MagicMock(return_value=iter([]))
+        with patch(_WR), patch(_WS):
+            stream.sync(state=state, transformer=self._transformer())
+        self.assertEqual(
+            state["bookmarks"]["test_stream"]["last_key_value"], "K2"
+        )
