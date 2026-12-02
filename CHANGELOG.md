@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0.4
+ - Add support for checkpointing of Full table streams.[#13](https://github.com/singer-io/tap-sap-sales-service-cloud/pull/13)
+
 ## 1.0.3
  - Add batch limit recovery and null-filter fallback for the batched requests. [#12](https://github.com/singer-io/tap-sap-sales-service-cloud/pull/12)
 

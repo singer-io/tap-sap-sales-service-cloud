@@ -1,5 +1,6 @@
 ﻿"""Unit tests for tap_sap_sales_service_cloud.streams.abstracts."""
 
+import copy
 import re
 import unittest
 from unittest.mock import MagicMock, patch
@@ -1381,3 +1382,242 @@ class TestBatchLimitRecovery(unittest.TestCase):
                          [["P1", "P2"], ["P3", "P4"], ["P5"]])
         got_b = sorted(r["ObjectID"] for s, r in written if s == "child_b")
         self.assertEqual(got_b, ["C1", "C2", "C3", "C4", "C5"])
+
+
+_WS = "tap_sap_sales_service_cloud.streams.abstracts.write_state"
+
+
+class TestFullTableCheckpoint(unittest.TestCase):
+    """FULL_TABLE root streams checkpoint their first key after each page."""
+
+    _transformer = staticmethod(TestBatchedChildSync._transformer)
+
+    @staticmethod
+    def _records(keys):
+        return [{"ObjectID": key, "Name": f"n-{key}"} for key in keys]
+
+    @staticmethod
+    def _enable(stream, page_size=2):
+        stream.replication_method = "FULL_TABLE"
+        stream.replication_keys = []
+        stream.key_properties = ["ObjectID"]
+        stream.orderby_field = "ObjectID"
+        stream.orderby_edm_type = "Edm.String"
+        stream.client.config["page_size"] = page_size
+        stream._key_comparison_ok = True
+        return stream
+
+    def _stream(self, keys=("K1", "K2", "K3", "K4", "K5"), **kwargs):
+        stream = self._enable(_make_stream(**kwargs))
+        stream.get_records = MagicMock(
+            return_value=iter(self._records(keys))
+        )
+        return stream
+
+    def _sync(self, stream, state):
+        snapshots = []
+        with patch(_WR), patch(
+            _WS, side_effect=lambda s: snapshots.append(copy.deepcopy(s))
+        ):
+            stream.sync(state=state, transformer=self._transformer())
+        return snapshots
+
+    @staticmethod
+    def _saved(snapshot, stream="test_stream"):
+        return snapshot.get("bookmarks", {}).get(stream, {})
+
+    def test_checkpoint_after_each_full_page_then_cleared(self):
+        state = {"bookmarks": {"other": {"k": "v"}}}
+        snapshots = self._sync(self._stream(), state)
+        self.assertEqual(
+            [self._saved(s) for s in snapshots],
+            [{"last_key_value": "K2", "orderby_field": "ObjectID"},
+             {"last_key_value": "K4", "orderby_field": "ObjectID"}],
+        )
+        self.assertEqual(snapshots[0]["bookmarks"]["other"], {"k": "v"})
+        self.assertEqual(state, {"bookmarks": {"other": {"k": "v"}}})
+
+    def test_stale_checkpoint_removed_when_stream_completes(self):
+        state = {"bookmarks": {"test_stream": {
+            "last_key_value": "K1", "orderby_field": "ObjectID"}}}
+        self._sync(self._stream(keys=("K1", "K2")), state)
+        self.assertEqual(state, {"bookmarks": {}})
+
+    def test_ineligible_streams_write_no_state(self):
+        def guid(s):
+            s.orderby_edm_type = "Edm.Guid"
+
+        def other_order(s):
+            s.orderby_field = "Name"
+
+        def no_edm_type(s):
+            s.orderby_edm_type = ""
+
+        def child(s):
+            s.parent = "parent"
+
+        def expand(s):
+            s.expand_nav_property = "Nav"
+
+        for tweak in (guid, other_order, no_edm_type, child, expand):
+            stream = self._stream()
+            tweak(stream)
+            self.assertEqual(self._sync(stream, {}), [], tweak.__name__)
+        self.assertEqual(
+            self._sync(self._stream(selected=False), {}), []
+        )
+
+    def test_page_size_not_reached_writes_no_state(self):
+        stream = self._stream(keys=("K1", "K2", "K3"))
+        stream.client.config["page_size"] = 10
+        self.assertEqual(self._sync(stream, {}), [])
+
+    def test_resume_filters_from_checkpoint(self):
+        stream = self._enable(_make_stream())
+        state = {"bookmarks": {"test_stream": {
+            "last_key_value": "K4", "orderby_field": "ObjectID"}}}
+        params = stream.build_params(state)
+        self.assertEqual(params["$filter"], "ObjectID ge 'K4'")
+        self.assertEqual(params["$orderby"], "ObjectID")
+
+    def test_resume_escapes_quotes(self):
+        stream = self._enable(_make_stream())
+        state = {"bookmarks": {"test_stream": {
+            "last_key_value": "O'Neil", "orderby_field": "ObjectID"}}}
+        self.assertEqual(
+            stream.build_params(state)["$filter"], "ObjectID ge 'O''Neil'"
+        )
+
+    def test_no_resume_filter_without_matching_checkpoint(self):
+        stream = self._enable(_make_stream())
+        self.assertNotIn("$filter", stream.build_params({}))
+        state = {"bookmarks": {"test_stream": {
+            "last_key_value": "K4", "orderby_field": "Name"}}}
+        self.assertNotIn("$filter", stream.build_params(state))
+        stream.orderby_edm_type = "Edm.Guid"
+        state["bookmarks"]["test_stream"]["orderby_field"] = "ObjectID"
+        self.assertNotIn("$filter", stream.build_params(state))
+
+    def test_out_of_order_records_disable_checkpointing(self):
+        state = {}
+        stream = self._stream(keys=("K3", "K4", "K1", "K2", "K5", "K6"))
+        snapshots = self._sync(stream, state)
+        # K4 was checkpointed, then K1 proved the order unreliable: the
+        # checkpoint is withdrawn and no later page writes a new one.
+        self.assertEqual(self._saved(snapshots[0])["last_key_value"], "K4")
+        self.assertEqual(len(snapshots), 2)
+        self.assertEqual(self._saved(snapshots[1]), {})
+
+    def test_blank_key_disables_checkpointing(self):
+        for bad in ("", None):
+            stream = self._stream(keys=("K1", bad, "K3", "K4"))
+            self.assertEqual(self._sync(stream, {}), [], repr(bad))
+
+    def test_batched_children_flushed_before_checkpoint(self):
+        parent, child = TestBatchedChildSync()._make_pair(_FakeChildServer())
+        child._batch_verified = True
+        self._enable(parent)
+        parent.get_records = MagicMock(return_value=iter(
+            self._records(["P1", "P2", "P3", "P4", "P5"])
+        ))
+        written, at_checkpoint = [], []
+
+        def record_state(snapshot):
+            at_checkpoint.append((
+                self._saved(snapshot)["last_key_value"],
+                sorted(r["ObjectID"] for s, r in written
+                       if s == "child_stream"),
+            ))
+
+        with patch(_WR, side_effect=lambda s, r: written.append((s, r))), \
+                patch(_WS, side_effect=record_state):
+            parent.sync(state={}, transformer=self._transformer())
+        # Children of P1 and P2 were queued when the first page ended.
+        self.assertEqual(at_checkpoint, [
+            ("P2", ["C1", "C2"]),
+            ("P4", ["C1", "C2", "C3", "C4"]),
+        ])
+        self.assertEqual(
+            sorted(r["ObjectID"] for s, r in written if s == "child_stream"),
+            ["C1", "C2", "C3", "C4", "C5"],
+        )
+
+
+class _CountServer:
+    """Answers '$inlinecount' requests from per-filter-operator counts."""
+
+    def __init__(self, total, at_least, below, fail=False):
+        self.counts = {None: total, "ge": at_least, "lt": below}
+        self.fail = fail
+        self.calls = 0
+
+    def __call__(self, path, params=None, headers=None):
+        self.calls += 1
+        if self.fail:
+            raise SAPSalesServiceCloudBadRequestError("no")
+        match = re.search(r" (ge|lt) '", params.get("$filter", ""))
+        count = self.counts[match.group(1) if match else None]
+        return {"d": {"results": [], "__count": str(count)}}
+
+
+class TestFullTableKeyComparisonProbe(unittest.TestCase):
+    """Entities that treat 'ge' as equality must not be checkpointed."""
+
+    _transformer = staticmethod(TestBatchedChildSync._transformer)
+
+    def _stream(self, server, keys=("K1", "K2", "K3", "K4", "K5")):
+        stream = TestFullTableCheckpoint._enable(_make_stream())
+        stream._key_comparison_ok = None
+        stream.client.get.side_effect = server
+        stream.get_records = MagicMock(return_value=iter(
+            TestFullTableCheckpoint._records(keys)
+        ))
+        return stream
+
+    @parameterized.expand([
+        ("real_comparison", _CountServer(772, 523, 249), True),
+        ("operators_act_as_equality", _CountServer(4011, 60, 60), False),
+        ("count_unavailable", _CountServer(0, 0, 0), False),
+        ("request_fails", _CountServer(10, 5, 5, fail=True), False),
+    ])
+    def test_probe_result(self, _, server, expected):
+        stream = self._stream(server)
+        self.assertEqual(stream._first_key_comparison_works("K2"), expected)
+
+    def test_probe_runs_once_per_stream(self):
+        server = _CountServer(772, 523, 249)
+        stream = self._stream(server)
+        stream._first_key_comparison_works("K2")
+        stream._first_key_comparison_works("K4")
+        self.assertEqual(server.calls, 3)
+
+    def test_unsupported_stream_writes_no_checkpoint(self):
+        stream = self._stream(_CountServer(4011, 60, 60))
+        snapshots = []
+        with patch(_WR), patch(
+            _WS, side_effect=lambda s: snapshots.append(copy.deepcopy(s))
+        ):
+            stream.sync(state={}, transformer=self._transformer())
+        self.assertEqual(snapshots, [])
+
+    def test_supported_stream_writes_checkpoints(self):
+        stream = self._stream(_CountServer(5, 3, 2))
+        snapshots = []
+        with patch(_WR), patch(
+            _WS, side_effect=lambda s: snapshots.append(copy.deepcopy(s))
+        ):
+            stream.sync(state={}, transformer=self._transformer())
+        self.assertEqual(len(snapshots), 2)
+
+    def test_unsupported_stream_ignores_saved_checkpoint(self):
+        stream = self._stream(_CountServer(4011, 60, 60))
+        state = {"bookmarks": {"test_stream": {
+            "last_key_value": "K2", "orderby_field": "ObjectID"}}}
+        seen = []
+        stream.get_records.side_effect = lambda **kw: (
+            seen.append(copy.deepcopy(kw["state"])) or iter([])
+        )
+        with patch(_WR), patch(_WS):
+            stream.sync(state=state, transformer=self._transformer())
+        self.assertEqual(seen, [{"bookmarks": {}}])
+        self.assertNotIn("$filter", stream.build_params(seen[0]))

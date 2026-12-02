@@ -61,6 +61,9 @@ class DynamicStream(BaseStream):
         self.orderby_field = (
             root_metadata.get(f"{MDATA_NS}.orderby-field") or ""
         )
+        self.orderby_edm_type = (
+            root_metadata.get(f"{MDATA_NS}.orderby-edm-type") or ""
+        )
         self.replication_key_edm_type = (
             root_metadata.get(f"{MDATA_NS}.replication-key-edm-type") or ""
         )
