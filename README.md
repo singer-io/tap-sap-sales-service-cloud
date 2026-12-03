@@ -93,6 +93,20 @@ standard API alongside one or more custom services, set up a separate
 connection (config file) per service, each pointing at the same
 `api_server` with a different `odata_path`
 
+## Skipping the Discovery Probe
+
+Discovery probes every entity set to drop inaccessible streams. To avoid
+repeating this when discovery is re-run, the tap uses a
+system-managed `skip_probe` config property. Users should not set it.
+
+- Missing or `false` (default): the probe runs.
+- `true`: the probe is skipped and all discovered streams are kept.
+
+After a discovery that ran the probe, the tap writes `"skip_probe": true`
+back to the `--config` file, so later discoveries skip it. The property must
+be reset to `false` (or removed) to probe again, e.g. when a connection is
+updated. This is a temporary workaround.
+
 ## Quick Start
 
 ```bash

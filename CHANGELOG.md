@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0.4
+ - Skip the discovery stream probe on repeat discoveries using a system-managed `skip_probe` config flag written back to the config file.[#14](https://github.com/singer-io/tap-sap-sales-service-cloud/pull/14)
+
 ## 1.0.3
  - Add batch limit recovery and null-filter fallback for the batched requests. [#12](https://github.com/singer-io/tap-sap-sales-service-cloud/pull/12)
 
