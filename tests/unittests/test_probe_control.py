@@ -61,6 +61,30 @@ class TestMarkProbeCompleted(unittest.TestCase):
             )
         self.assertTrue(config[SKIP_PROBE_KEY])
 
+    def test_failed_write_keeps_original_config(self):
+        original = {"username": "u", "password": "secret"}
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump(original, file)
+
+        with mock.patch(
+            "tap_sap_sales_service_cloud.probe_control.json.dump",
+            side_effect=OSError("disk full"),
+        ):
+            mark_probe_completed({}, self.path)
+
+        with open(self.path, encoding="utf-8") as file:
+            self.assertEqual(json.load(file), original)
+        self.assertEqual(os.listdir(self.tmp.name), ["config.json"])
+
+    def test_preserves_file_permissions(self):
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump({}, file)
+        os.chmod(self.path, 0o600)
+
+        mark_probe_completed({}, self.path)
+
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+
     def test_unwritable_config_does_not_raise(self):
         config = {}
         mark_probe_completed(config, os.path.join(self.tmp.name, "missing.json"))
