@@ -23,7 +23,7 @@ from tap_sap_sales_service_cloud.stream_probe import probe_all_streams
 LOGGER = singer.get_logger()
 
 
-def discover(client=None) -> Catalog:
+def discover(client=None, skip_probe: bool = False) -> Catalog:
     """Run metadata-driven discovery and return a pruned Singer Catalog.
 
     Parameters
@@ -32,6 +32,8 @@ def discover(client=None) -> Catalog:
         An authenticated
         :class:`~tap_sap_sales_service_cloud.client.SAPSalesServiceCloudClient`
         instance.
+    skip_probe:
+        When ``True``, skip Phase 2 and keep every discovered stream.
 
     Returns
     -------
@@ -49,11 +51,15 @@ def discover(client=None) -> Catalog:
     )
 
     # Phase 2 — Probe-prune (cascade-exclude handled inside probe module).
-    LOGGER.info("Phase 2: Probing streams for accessibility ...")
-    all_excluded = probe_all_streams(client, stream_defs)
-    LOGGER.info(
-        "Phase 2 complete: %d stream(s) excluded.", len(all_excluded)
-    )
+    if not skip_probe:
+        LOGGER.info("Phase 2: Probing streams for accessibility ...")
+        all_excluded = probe_all_streams(client, stream_defs)
+        LOGGER.info(
+            "Phase 2 complete: %d stream(s) excluded.", len(all_excluded)
+        )
+    else:
+        LOGGER.info("Phase 2: Skipping stream probe (skip_probe is true).")
+        all_excluded = set()
 
     # Build Catalog entries, skipping excluded streams.
     entries = []
