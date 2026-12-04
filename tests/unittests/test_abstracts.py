@@ -17,7 +17,7 @@ from tap_sap_sales_service_cloud.exceptions import (
 )
 from tap_sap_sales_service_cloud.metadata_discovery import MDATA_NS
 from tap_sap_sales_service_cloud.streams.abstracts import (
-    DEFAULT_PAGE_SIZE, ODATA_DATE_RE,
+    DEFAULT_PAGE_SIZE, ODATA_DATE_RE, _and_filter,
 )
 
 # ---------------------------------------------------------------------------
@@ -1459,9 +1459,20 @@ class TestFullTableCheckpoint(unittest.TestCase):
         def expand(s):
             s.expand_nav_property = "Nav"
 
-        for tweak in (guid, other_order, no_edm_type, child, expand):
+        def no_orderby(s):
+            # Not sortable, so build_params sends no $orderby.
+            s.orderby_field = ""
+
+        def blank_key_and_orderby(s):
+            s.key_properties = [""]
+            s.orderby_field = ""
+
+        for tweak in (guid, other_order, no_edm_type, child, expand,
+                      no_orderby, blank_key_and_orderby):
             stream = self._stream()
             tweak(stream)
+            self.assertFalse(stream._can_checkpoint_full_table(),
+                             tweak.__name__)
             self.assertEqual(self._sync(stream, {}), [], tweak.__name__)
         self.assertEqual(
             self._sync(self._stream(selected=False), {}), []
@@ -1508,10 +1519,11 @@ class TestFullTableCheckpoint(unittest.TestCase):
         self.assertEqual(len(snapshots), 2)
         self.assertEqual(self._saved(snapshots[1]), {})
 
-    def test_blank_key_disables_checkpointing(self):
-        for bad in ("", None):
-            stream = self._stream(keys=("K1", bad, "K3", "K4"))
-            self.assertEqual(self._sync(stream, {}), [], repr(bad))
+    def test_blank_or_non_string_key_disables_checkpointing(self):
+        for bad in ("", None, 123, 1.5, True, ["K2"]):
+            for keys in (("K1", bad, "K3", "K4"), (bad, "K2", "K3", "K4")):
+                stream = self._stream(keys=keys)
+                self.assertEqual(self._sync(stream, {}), [], repr(keys))
 
     def test_batched_children_flushed_before_checkpoint(self):
         parent, child = TestBatchedChildSync()._make_pair(_FakeChildServer())
@@ -1552,11 +1564,20 @@ class _FilterServer:
 
     CLAUSE = re.compile(r"(\w+) (ge|lt|eq) '((?:[^']|'')*)'")
 
-    def __init__(self, keys, mode="real", fail=False):
+    _LEN = object()
+
+    def __init__(self, keys, mode="real", fail=False, error=None,
+                 probe_error=None, count=_LEN):
         self.keys = list(keys)
         self.mode = mode
         self.fail = fail
+        # Raised on every request / only on the probe's '$top=1' requests.
+        self.error = error
+        self.probe_error = probe_error
+        # Value for '__count': None omits it, otherwise sent as given.
+        self.count = count
         self.calls = 0
+        self.requests = []
 
     def _matches(self, key, op, value):
         if self.mode == "equality" or op == "eq":
@@ -1565,16 +1586,28 @@ class _FilterServer:
 
     def __call__(self, path, params=None, headers=None):
         self.calls += 1
+        self.requests.append(dict(params))
         if self.fail:
             raise SAPSalesServiceCloudBadRequestError("no")
+        if self.error is not None:
+            raise self.error
+        if self.probe_error is not None and params["$top"] == 1:
+            raise self.probe_error
         clauses = self.CLAUSE.findall(params.get("$filter", ""))
         rows = [
             {"ObjectID": key} for key in self.keys
             if all(self._matches(key, op, val.replace("''", "'"))
                    for _, op, val in clauses)
         ]
-        return {"d": {"results": rows[:params["$top"]],
-                      "__count": str(len(rows))}}
+        if "$orderby" in params:
+            rows.sort(key=lambda row: row["ObjectID"])
+        skip = params.get("$skip", 0)
+        data = {"results": rows[skip:skip + params["$top"]]}
+        if self.count is self._LEN:
+            data["__count"] = str(len(rows))
+        elif self.count is not None:
+            data["__count"] = self.count
+        return {"d": data}
 
 
 _KEYS = ["K1", "K2", "K3", "K4", "K5"]
@@ -1609,6 +1642,16 @@ class TestFullTableKeyComparisonProbe(unittest.TestCase):
         ("count_unavailable", lambda: _FilterServer([]), "K2", False),
         ("request_fails", lambda: _FilterServer(_KEYS, fail=True), "K2",
          False),
+        ("timeout",
+         lambda: _FilterServer(_KEYS, error=Timeout("slow")), "K2", False),
+        ("server_error",
+         lambda: _FilterServer(
+             _KEYS, error=SAPSalesServiceCloudInternalServerError("500")),
+         "K2", False),
+        ("count_missing", lambda: _FilterServer(_KEYS, count=None), "K2",
+         False),
+        ("count_non_numeric", lambda: _FilterServer(_KEYS, count="many"),
+         "K2", False),
     ])
     def test_probe_result(self, _, make_server, value, expected):
         stream = self._stream(make_server())
@@ -1651,6 +1694,41 @@ class TestFullTableKeyComparisonProbe(unittest.TestCase):
             stream.sync(state=state, transformer=self._transformer())
         self.assertEqual(seen, [{"bookmarks": {}}])
         self.assertNotIn("$filter", stream.build_params(seen[0]))
+
+
+class TestFullTableProbeFailureFallback(unittest.TestCase):
+    """A failing probe falls back to a full load instead of aborting."""
+
+    _transformer = staticmethod(TestBatchedChildSync._transformer)
+    KEYS = [f"K{i:02d}" for i in range(1, 10)]
+
+    @parameterized.expand([
+        ("timeout", lambda: Timeout("slow")),
+        ("server_error",
+         lambda: SAPSalesServiceCloudInternalServerError("500")),
+    ])
+    def test_probe_error_during_fresh_load(self, _, make_error):
+        server = _FilterServer(self.KEYS, probe_error=make_error())
+        emitted, _, checkpoints = TestFullTableResumeSync()._run(server, {})
+        self.assertEqual(emitted, self.KEYS)
+        self.assertEqual(checkpoints, [])
+
+    @parameterized.expand([
+        ("timeout", lambda: Timeout("slow")),
+        ("count_missing", None),
+    ])
+    def test_probe_error_on_resume_reloads_and_clears(self, _, make_error):
+        server = (
+            _FilterServer(self.KEYS, probe_error=make_error())
+            if make_error else _FilterServer(self.KEYS, count=None)
+        )
+        state = TestFullTableResumeSync._saved_state("K04")
+        emitted, _, checkpoints = TestFullTableResumeSync()._run(
+            server, state
+        )
+        self.assertEqual(emitted, self.KEYS)
+        self.assertEqual(checkpoints, [])
+        self.assertEqual(state, {"bookmarks": {}})
 
 
 class TestFullTableCheckpointStateHandling(unittest.TestCase):
@@ -1807,4 +1885,101 @@ class TestFullTableCheckpointStateHandling(unittest.TestCase):
             stream.sync(state=state, transformer=self._transformer())
         self.assertEqual(
             state["bookmarks"]["test_stream"]["last_key_value"], "K2"
+        )
+
+
+class TestFullTableResumeSync(unittest.TestCase):
+    """sync() resuming from a saved checkpoint, using the real get_records."""
+
+    _transformer = staticmethod(TestBatchedChildSync._transformer)
+    KEYS = [f"K{i:02d}" for i in range(1, 10)]
+
+    def _run(self, server, state):
+        stream = TestFullTableCheckpoint._enable(_make_stream())
+        stream._key_comparison_ok = None
+        stream.client.get.side_effect = server
+        emitted, live_keys, snapshots = [], [], []
+
+        def record(_, rec):
+            emitted.append(rec["ObjectID"])
+            live_keys.append(
+                state.get("bookmarks", {}).get("test_stream", {})
+                .get("last_key_value")
+            )
+
+        with patch(_WR, side_effect=record), patch(
+            _WS, side_effect=lambda st: snapshots.append(copy.deepcopy(st))
+        ):
+            stream.sync(state=state, transformer=self._transformer())
+        checkpoints = [
+            s["bookmarks"]["test_stream"]["last_key_value"]
+            for s in snapshots
+            if "last_key_value" in s.get("bookmarks", {}).get(
+                "test_stream", {})
+        ]
+        return emitted, live_keys, checkpoints
+
+    @staticmethod
+    def _saved_state(key):
+        return {"bookmarks": {"test_stream": {
+            "last_key_value": key, "orderby_field": "ObjectID"}}}
+
+    def test_resume_reads_only_remaining_keys_across_pages(self):
+        server = _FilterServer(self.KEYS)
+        state = self._saved_state("K04")
+        emitted, live_keys, checkpoints = self._run(server, state)
+
+        # K04 is read again (boundary), nothing before it is.
+        self.assertEqual(emitted, ["K04", "K05", "K06", "K07", "K08", "K09"])
+        # Probed with the saved value, then paged with the resume filter.
+        filters = [r.get("$filter") for r in server.requests]
+        self.assertIn("ObjectID lt 'K04'", filters)
+        data_requests = [r for r in server.requests if r["$top"] == 2]
+        self.assertEqual(
+            [r["$filter"] for r in data_requests],
+            ["ObjectID ge 'K04'"] * 4,
+        )
+        self.assertEqual([r["$skip"] for r in data_requests], [0, 2, 4, 6])
+        self.assertTrue(all(r["$orderby"] == "ObjectID"
+                            for r in data_requests))
+        # New checkpoints continue from the resumed position.
+        self.assertEqual(checkpoints, ["K05", "K07", "K09"])
+        # The saved checkpoint is untouched until the stream completes...
+        self.assertEqual(set(live_keys), {"K04"})
+        # ...and removed afterwards.
+        self.assertEqual(state, {"bookmarks": {}})
+
+    def test_resume_with_failing_probe_reloads_everything(self):
+        server = _FilterServer(self.KEYS, mode="equality")
+        state = self._saved_state("K04")
+        emitted, _, checkpoints = self._run(server, state)
+
+        self.assertEqual(emitted, self.KEYS)
+        data_requests = [r for r in server.requests if r["$top"] == 2]
+        self.assertTrue(data_requests)
+        self.assertTrue(all("$filter" not in r for r in data_requests))
+        self.assertEqual(checkpoints, [])
+        self.assertEqual(state, {"bookmarks": {}})
+
+    def test_fresh_load_checkpoints_every_page_and_clears_at_the_end(self):
+        server = _FilterServer(self.KEYS)
+        state = {}
+        emitted, _, checkpoints = self._run(server, state)
+
+        self.assertEqual(emitted, self.KEYS)
+        self.assertEqual(checkpoints, ["K02", "K04", "K06", "K08"])
+        self.assertEqual(state, {})
+
+
+class TestAndFilter(unittest.TestCase):
+
+    def test_no_existing_filter_returns_the_clause(self):
+        self.assertEqual(_and_filter(None, "Code ge 'K4'"), "Code ge 'K4'")
+        self.assertEqual(_and_filter("", "Code ge 'K4'"), "Code ge 'K4'")
+
+    def test_existing_filter_is_parenthesised(self):
+        # Without the parentheses this would read 'A or (B and Code ge x)'.
+        self.assertEqual(
+            _and_filter("A eq 1 or B eq 2", "Code ge 'K4'"),
+            "(A eq 1 or B eq 2) and Code ge 'K4'",
         )

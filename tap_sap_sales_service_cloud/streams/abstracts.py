@@ -107,6 +107,12 @@ def _format_odata_datetime(dt: datetime) -> str:
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")
 
 
+def _and_filter(existing: Optional[str], clause: str) -> str:
+    """AND *clause* onto *existing*, parenthesised so an 'or' inside the
+    existing filter cannot swallow the restriction."""
+    return f"({existing}) and {clause}" if existing else clause
+
+
 def _odata_string_literal(value: str) -> str:
     """Quote *value* as an OData string literal (single quotes doubled)."""
     return "'" + value.replace("'", "''") + "'"
@@ -293,10 +299,8 @@ class BaseStream(ABC):
                     f"{self.orderby_field} ge "
                     f"{_odata_string_literal(resume_value)}"
                 )
-                params["$filter"] = (
-                    f"{params['$filter']} and {resume_clause}"
-                    if "$filter" in params
-                    else resume_clause
+                params["$filter"] = _and_filter(
+                    params.get("$filter"), resume_clause
                 )
 
         # $orderby ensures deterministic page order so that $skip-based
@@ -347,7 +351,9 @@ class BaseStream(ABC):
         """Whether this run of the stream can resume from a key checkpoint.
 
         Only selected root streams that are ordered by their first key
-        property qualify. The key must be Edm.String because the resume
+        property qualify. A non-empty orderby_field is required because it is
+        what makes build_params send $orderby, without which page order is
+        undefined. The key must be Edm.String because the resume
         filter is a 'ge' comparison against a string literal, which is not
         valid for every type.
         """
@@ -359,6 +365,7 @@ class BaseStream(ABC):
             and not self.expand_nav_property
             and self.is_selected()
             and self.key_properties
+            and self.orderby_field
             and self.orderby_field == self.key_properties[0]
             and self.orderby_edm_type == "Edm.String"
         )

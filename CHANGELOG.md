@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.4
+## 1.1.0
  - Add support for checkpointing of Full table streams.[#13](https://github.com/singer-io/tap-sap-sales-service-cloud/pull/13)
 
 ## 1.0.3
