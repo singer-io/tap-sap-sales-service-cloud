@@ -1038,6 +1038,17 @@ def discover_dynamic_streams(client) -> Tuple[Dict, Dict, Dict]:
                 f"{MDATA_NS}.replication-key-edm-type",
                 replication_key_edm_type,
             )
+        # A FULL_TABLE checkpoint resumes with '<key> ge <literal>', which is
+        # only valid for some Edm types, so the key's type has to be known.
+        if orderby_field and replication_method == "FULL_TABLE":
+            orderby_edm_type = entity_edm_types.get(orderby_field)
+            if orderby_edm_type:
+                mdata = metadata.write(
+                    mdata,
+                    (),
+                    f"{MDATA_NS}.orderby-edm-type",
+                    orderby_edm_type,
+                )
 
         if parent_stream:
             mdata = metadata.write(

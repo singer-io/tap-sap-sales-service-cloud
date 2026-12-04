@@ -16,11 +16,11 @@ import copy
 import re
 from abc import ABC
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from requests.exceptions import Timeout
 from singer import (Transformer, get_bookmark, get_logger, metadata, metrics,
-                    write_bookmark, write_record, write_schema)
+                    write_bookmark, write_record, write_schema, write_state)
 from singer.utils import strftime, strptime_with_tz
 
 from tap_sap_sales_service_cloud.client import (
@@ -83,6 +83,10 @@ _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # None" (no replication key) on BaseStream.effective_bookmark.
 _BOOKMARK_UNSET = object()
 
+# Bookmark keys that hold a FULL_TABLE stream's resume point while it runs.
+FT_LAST_KEY = "last_key_value"
+FT_ORDERBY_FIELD = "orderby_field"
+
 
 def _format_odata_datetimeoffset(dt: datetime) -> str:
     """Format for ``Edm.DateTimeOffset`` filter literal.
@@ -101,6 +105,17 @@ def _format_odata_datetime(dt: datetime) -> str:
     """
     utc_dt = dt.astimezone(timezone.utc)
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+
+def _and_filter(existing: Optional[str], clause: str) -> str:
+    """AND *clause* onto *existing*, parenthesised so an 'or' inside the
+    existing filter cannot swallow the restriction."""
+    return f"({existing}) and {clause}" if existing else clause
+
+
+def _odata_string_literal(value: str) -> str:
+    """Quote *value* as an OData string literal (single quotes doubled)."""
+    return "'" + value.replace("'", "''") + "'"
 
 
 class BaseStream(ABC):
@@ -129,6 +144,9 @@ class BaseStream(ABC):
     # $orderby field confirmed sortable via EDMX sap:sortable annotation.
     # Empty string means no $orderby is sent for this stream.
     orderby_field: str = ""
+
+    # Edm type of orderby_field, recorded by discovery for FULL_TABLE streams.
+    orderby_edm_type: str = ""
 
     # Raw Edm type of the replication key field.  Determines OData filter
     # keyword: 'Edm.DateTimeOffset' -> datetimeoffset'...' else datetime'...'
@@ -180,6 +198,9 @@ class BaseStream(ABC):
         self._batch_verified = False
         self._batch_verify_attempts = 0
         self._batch_success_streak = 0
+        # Whether 'ge'/'lt' on the first key really compare (see
+        # _first_key_comparison_works). None until first needed.
+        self._key_comparison_ok: Optional[bool] = None
 
     # ------------------------------------------------------------------
     # Catalog helpers
@@ -271,6 +292,17 @@ class BaseStream(ABC):
                 else clause
             )
 
+        if self._can_checkpoint_full_table(parent_obj, parent_objs):
+            resume_value = self._full_table_resume_value(state)
+            if resume_value:
+                resume_clause = (
+                    f"{self.orderby_field} ge "
+                    f"{_odata_string_literal(resume_value)}"
+                )
+                params["$filter"] = _and_filter(
+                    params.get("$filter"), resume_clause
+                )
+
         # $orderby ensures deterministic page order so that $skip-based
         # pagination always yields the same sequence across retries.
         # Only applied when confirmed sortable via EDMX sap:sortable
@@ -306,6 +338,156 @@ class BaseStream(ABC):
         if not match:
             return None
         return pattern.sub(match.group("rest"), filter_value, count=1)
+
+    # ------------------------------------------------------------------
+    # FULL_TABLE checkpoint helpers
+    # ------------------------------------------------------------------
+
+    def _can_checkpoint_full_table(
+        self,
+        parent_obj: Optional[Dict] = None,
+        parent_objs: Optional[List[Dict]] = None,
+    ) -> bool:
+        """Whether this run of the stream can resume from a key checkpoint.
+
+        Only selected root streams that are ordered by their first key
+        property qualify. A non-empty orderby_field is required because it is
+        what makes build_params send $orderby, without which page order is
+        undefined. The key must be Edm.String because the resume
+        filter is a 'ge' comparison against a string literal, which is not
+        valid for every type.
+        """
+        return bool(
+            self.replication_method == "FULL_TABLE"
+            and not self.parent
+            and not parent_obj
+            and not parent_objs
+            and not self.expand_nav_property
+            and self.is_selected()
+            and self.key_properties
+            and self.orderby_field
+            and self.orderby_field == self.key_properties[0]
+            and self.orderby_edm_type == "Edm.String"
+        )
+
+    def _full_table_resume_value(self, state: Dict) -> Optional[str]:
+        """Return the saved key to resume after, or None for a fresh load."""
+        value = get_bookmark(state, self.tap_stream_id, FT_LAST_KEY)
+        field = get_bookmark(state, self.tap_stream_id, FT_ORDERBY_FIELD)
+        if isinstance(value, str) and value and field == self.orderby_field:
+            return value
+        return None
+
+    def _filtered_count(
+        self, odata_filter: Optional[str]
+    ) -> Tuple[int, List[Dict]]:
+        """Server-side ``$inlinecount`` under *odata_filter*, plus one row."""
+        params: Dict[str, Any] = {"$top": 1, "$inlinecount": "allpages"}
+        if odata_filter:
+            params["$filter"] = odata_filter
+        payload = self._get_with_null_filter_fallback(params)
+        data = (payload or {}).get("d") or {}
+        rows = data.get("results")
+        return int(data.get("__count")), rows if isinstance(rows, list) else []
+
+    def _first_key_comparison_works(self, value: str) -> bool:
+        """Check that 'ge' and 'lt' on the first key compare as expected.
+
+        Some entities (the context-dependent code lists) accept '<key> ge x'
+        but treat every comparison operator as equality, so a resume from
+        'ge' would silently skip the rows after the checkpoint. For a real
+        comparison, rows '>= value' plus rows '< value' are all the rows, and
+        no row returned for '< value' has the boundary key itself. The second
+        condition matters because two equally sized key groups make an
+        equality-only backend pass the sum alone. C4C rejects 'ge and lt' on
+        one property, so the row sampled by the '<' request is used instead.
+        Checked once per stream and run; any doubt means "no".
+        """
+        if self._key_comparison_ok is None:
+            literal = _odata_string_literal(value)
+            key = self.orderby_field
+            try:
+                total, _ = self._filtered_count(None)
+                at_least, _ = self._filtered_count(f"{key} ge {literal}")
+                below, sample = self._filtered_count(f"{key} lt {literal}")
+                self._key_comparison_ok = bool(
+                    total
+                    and at_least + below == total
+                    and not any(row.get(key) == value for row in sample)
+                )
+            except (SAPSalesServiceCloudError, Timeout, TypeError,
+                    ValueError):
+                self._key_comparison_ok = False
+            if not self._key_comparison_ok:
+                LOGGER.warning(
+                    "Stream '%s' — '%s' does not support range comparisons "
+                    "(or its row count is unreliable); "
+                    "checkpoint is disabled for this stream.",
+                    self.tap_stream_id, key,
+                )
+        return self._key_comparison_ok
+
+    def _withdraw_full_table_checkpoint(
+        self, base_state: Dict, checkpoint_written: bool
+    ) -> None:
+        """Emit STATE without a resume point, if one could be in effect.
+
+        That is the case when this run already emitted one, or when the
+        starting state carried one that a resume would otherwise reuse.
+        """
+        snapshot = copy.deepcopy(base_state)
+        had_saved = self._clear_full_table_checkpoint(snapshot)
+        if had_saved or checkpoint_written:
+            write_state(snapshot)
+
+    def _clear_full_table_checkpoint(self, state: Dict) -> bool:
+        """Drop the resume point; return whether there was one."""
+        bookmarks = state.get("bookmarks", {})
+        saved = bookmarks.get(self.tap_stream_id)
+        if not saved or FT_LAST_KEY not in saved:
+            return False
+        saved.pop(FT_LAST_KEY, None)
+        saved.pop(FT_ORDERBY_FIELD, None)
+        if not saved:
+            bookmarks.pop(self.tap_stream_id)
+        return True
+
+    def _write_full_table_checkpoint(
+        self,
+        base_state: Dict,
+        state: Dict,
+        transformer: Transformer,
+        last_key_value: str,
+        batch_children: List["BaseStream"],
+        pending: Dict[int, List[Dict]],
+    ) -> None:
+        """Emit a resume point once the page and its children are written.
+
+        Queued batched children are flushed first: a resume starts at the
+        checkpointed key, so a parent that was only queued would never get
+        its children fetched.
+
+        The STATE message is built from *base_state*, a copy taken when the
+        stream started, and not from the live *state*. Descendants with their
+        own replication key advance their bookmarks in memory as parents are
+        processed; persisting those would make a resume skip older children
+        of parents that were never reached.
+        """
+        for child in batch_children:
+            queue = pending[id(child)]
+            if queue:
+                child.sync_parent_batch(state, transformer, queue)
+                pending[id(child)] = []
+        snapshot = copy.deepcopy(base_state)
+        write_bookmark(snapshot, self.tap_stream_id, FT_LAST_KEY, last_key_value)
+        write_bookmark(
+            snapshot, self.tap_stream_id, FT_ORDERBY_FIELD, self.orderby_field
+        )
+        write_state(snapshot)
+        LOGGER.info(
+            "Stream '%s' — checkpoint written at %s=%s.",
+            self.tap_stream_id, self.orderby_field, last_key_value,
+        )
 
     # ------------------------------------------------------------------
     # Bookmark helpers
@@ -912,6 +1094,30 @@ class BaseStream(ABC):
         # start_date so that zero-record syncs never write a spurious bookmark.
         current_max_bookmark = None
 
+        # FULL_TABLE roots checkpoint their first key after every full page.
+        checkpoint_page_size = 0
+        if self._can_checkpoint_full_table(parent_obj, parent_objs):
+            checkpoint_page_size = max(0, int(
+                self.client.config.get("page_size", DEFAULT_PAGE_SIZE)
+            ))
+            resume_value = self._full_table_resume_value(state)
+            if resume_value:
+                if self._first_key_comparison_works(resume_value):
+                    LOGGER.info(
+                        "Resuming FULL_TABLE stream '%s' from %s=%s.",
+                        self.tap_stream_id, self.orderby_field, resume_value,
+                    )
+                else:
+                    # Resuming would skip rows; reload the stream instead.
+                    self._clear_full_table_checkpoint(state)
+                    checkpoint_page_size = 0
+        last_key_value = None
+        fetched = 0
+        checkpoint_written = False
+        checkpoint_base = (
+            copy.deepcopy(state) if checkpoint_page_size else None
+        )
+
         records = self.get_records(
             state=state, parent_obj=parent_obj, parent_objs=parent_objs
         )
@@ -992,6 +1198,44 @@ class BaseStream(ABC):
                             queue = pending[id(child_stream)] = []
                         queue.append(transformed_record)
 
+                if checkpoint_page_size:
+                    key_value = transformed_record.get(self.orderby_field)
+                    if (
+                        not isinstance(key_value, str)
+                        or not key_value
+                        or (
+                            last_key_value is not None
+                            and key_value < last_key_value
+                        )
+                    ):
+                        # The order is not trustworthy, so no resume point
+                        # from this stream can be. Drop any already written.
+                        LOGGER.warning(
+                            "Stream '%s' — records are not in ascending "
+                            "order of '%s' (got %r after %r); checkpointing "
+                            "disabled for this run.",
+                            self.tap_stream_id, self.orderby_field,
+                            key_value, last_key_value,
+                        )
+                        checkpoint_page_size = 0
+                        self._withdraw_full_table_checkpoint(
+                            checkpoint_base, checkpoint_written
+                        )
+                    else:
+                        last_key_value = key_value
+                        fetched += 1
+                        if fetched % checkpoint_page_size == 0:
+                            if self._first_key_comparison_works(
+                                last_key_value
+                            ):
+                                self._write_full_table_checkpoint(
+                                    checkpoint_base, state, transformer,
+                                    last_key_value, batch_children, pending,
+                                )
+                                checkpoint_written = True
+                            else:
+                                checkpoint_page_size = 0
+
             for child_stream in batch_children:
                 queue = pending[id(child_stream)]
                 if queue:
@@ -1004,5 +1248,17 @@ class BaseStream(ABC):
                     key=bookmark_key,
                     value=current_max_bookmark,
                 )
+
+            # Finished: the next run is a fresh full load. This also covers
+            # loads that could not checkpoint (e.g. the stream became
+            # ineligible), so an old resume point can never be reused later.
+            # The caller emits STATE as soon as the stream completes.
+            if (
+                not self.parent
+                and not parent_obj
+                and not parent_objs
+                and self.is_selected()
+            ):
+                self._clear_full_table_checkpoint(state)
 
             return counter.value
