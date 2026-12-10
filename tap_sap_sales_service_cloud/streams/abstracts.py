@@ -47,7 +47,7 @@ CHILD_BATCH_VERIFY_MAX_CHUNKS = 3
 # batches double it again (capped at CHILD_BATCH_MAX_PARENTS).
 CHILD_BATCH_GROW_AFTER = 5
 
-DEFAULT_PAGE_SIZE = 10000
+DEFAULT_PAGE_SIZE = 50
 
 
 class _ChildBatchRejected(Exception):
@@ -838,6 +838,9 @@ class BaseStream(ABC):
                 skip,
                 page_size,
             )
+
+            if skip == 700:
+                raise Exception("Reached the point to Interrupt the sync. Raising Exception...")
 
     # ------------------------------------------------------------------
     # Batched child sync
