@@ -852,3 +852,62 @@ class TestDedupCaseInsensitiveProperties(unittest.TestCase):
         # Unrelated fields must be unaffected.
         self.assertIn("ObjectID", schema_props)
         self.assertIn("TextContent", schema_props)
+
+
+class TestOrderbyEdmTypeMetadata(unittest.TestCase):
+    """FULL_TABLE streams record the Edm type of their $orderby field."""
+
+    _METADATA_XML = """
+    <Edmx>
+      <DataServices>
+        <Schema Namespace="TestModel"
+                xmlns:sap="http://www.sap.com/Protocols/SAPData">
+          <EntityType Name="Color">
+            <Key><PropertyRef Name="Code" /></Key>
+            <Property Name="Code" Type="Edm.String" sap:filterable="true" />
+          </EntityType>
+          <EntityType Name="Widget">
+            <Key><PropertyRef Name="Id" /></Key>
+            <Property Name="Id" Type="Edm.Guid" sap:filterable="true" />
+          </EntityType>
+          <EntityType Name="Account">
+            <Key><PropertyRef Name="ID" /></Key>
+            <Property Name="ID" Type="Edm.String" sap:filterable="true" />
+            <Property Name="ChangedOn" Type="Edm.DateTime"
+                      sap:filterable="true" />
+          </EntityType>
+          <EntityContainer Name="DefaultContainer">
+            <EntitySet Name="ColorCollection" EntityType="TestModel.Color" />
+            <EntitySet Name="WidgetCollection"
+                       EntityType="TestModel.Widget" />
+            <EntitySet Name="AccountCollection"
+                       EntityType="TestModel.Account" />
+          </EntityContainer>
+        </Schema>
+      </DataServices>
+    </Edmx>
+    """
+
+    def _root_metadata(self, stream):
+        _schemas, field_metadata, _defs = discover_dynamic_streams(
+            _FakeClient(self._METADATA_XML)
+        )
+        return metadata.to_map(field_metadata[stream]).get((), {})
+
+    def test_full_table_records_orderby_edm_type(self):
+        self.assertEqual(
+            self._root_metadata("color_collection")[
+                f"{MDATA_NS}.orderby-edm-type"],
+            "Edm.String",
+        )
+        self.assertEqual(
+            self._root_metadata("widget_collection")[
+                f"{MDATA_NS}.orderby-edm-type"],
+            "Edm.Guid",
+        )
+
+    def test_incremental_stream_does_not_record_it(self):
+        self.assertNotIn(
+            f"{MDATA_NS}.orderby-edm-type",
+            self._root_metadata("account_collection"),
+        )
