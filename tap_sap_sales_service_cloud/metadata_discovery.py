@@ -450,9 +450,9 @@ def _pff_schema(
     entity_edm_types: Dict,
 ) -> Dict:
     """Return the JSON Schema for *parent_filter_field*, enriched with
-    ``x-edm-type`` so that :func:`stream_probe._probe_filter_value` can
-    emit the correct OData datetime literal (``datetime'...'`` vs
-    ``datetimeoffset'...'``) without needing a separate Edm-type lookup.
+    ``x-edm-type`` so that the correct OData datetime literal
+    (``datetime'...'`` vs ``datetimeoffset'...'``) can be emitted without
+    needing a separate Edm-type lookup.
     """
     if not parent_filter_field:
         return {}
