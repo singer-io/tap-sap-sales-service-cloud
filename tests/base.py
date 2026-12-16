@@ -11044,6 +11044,11 @@ class SAPSalesServiceCloudBaseTest(BaseCase):
         }
 
     @classmethod
+    def expected_stream_names(cls):
+        """A set of expected stream names"""
+        return set(cls.expected_metadata().keys()) | cls.probe_excluded_streams()
+
+    @classmethod
     def get_child_streams_with_no_replication_keys(cls):
         """Return the set of child stream ids that have no replication key.
 
@@ -11440,7 +11445,8 @@ class SAPSalesServiceCloudBaseTest(BaseCase):
             "social_media_user_profile_user_information_collection"
         }
 
-    def probe_excluded_streams(self):
+    @classmethod
+    def probe_excluded_streams(cls):
         return {
                 'lean_invoice_text_collection_collection',
                 'code_list_mapping_external_code_collection',
