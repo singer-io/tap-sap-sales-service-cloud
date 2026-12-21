@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.2.0
+ - Remove the discovery-time stream probe. All entity sets are now emitted in the catalog. [#15](https://github.com/singer-io/tap-sap-sales-service-cloud/pull/15)
+
 ## 1.1.0
  - Add support for checkpointing of Full table streams.[#13](https://github.com/singer-io/tap-sap-sales-service-cloud/pull/13)
 
